@@ -1,0 +1,61 @@
+pipeline {
+  agent any
+  environment {
+    AWS_REGION = "us-east-1"                   // change if needed
+    AWS_ACCOUNT_ID = credentials('aws-account-id') // Jenkins secret text with account id (or set env)
+    ECR_REPO_BLOG = "blog-svc"
+    ECR_REPO_SENTI = "senti-svc"
+    ECR_REPO_NOTIFY = "notify-svc"
+    TF_DIR = "terraform"
+  }
+  stages {
+    stage('Checkout') {
+      steps {
+        checkout scm
+      }
+    }
+    stage('Build & Push Images') {
+      steps {
+        script {
+          def services = ["blog-service":ECR_REPO_BLOG, "sentiment-service":ECR_REPO_SENTI, "notify-service":ECR_REPO_NOTIFY]
+          services.each { dirName, repoName ->
+            dir(dirName) {
+              sh """
+                echo "Building ${repoName}"
+                docker build -t ${repoName}:${BUILD_NUMBER} .
+                aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+                # create repo if it does not exist (idempotent)
+                aws ecr describe-repositories --repository-names ${repoName} --region ${AWS_REGION} || aws ecr create-repository --repository-name ${repoName} --region ${AWS_REGION}
+                docker tag ${repoName}:${BUILD_NUMBER} ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${repoName}:${BUILD_NUMBER}
+                docker push ${AWS_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/${repoName}:${BUILD_NUMBER}
+              """
+            }
+          }
+        }
+      }
+    }
+    stage('Terraform Deploy') {
+      steps {
+        dir("${TF_DIR}") {
+          withEnv(["IMAGE_TAG=${env.BUILD_NUMBER}", "AWS_ACCOUNT_ID=${AWS_ACCOUNT_ID}", "AWS_REGION=${AWS_REGION}"]) {
+            sh '''
+              terraform init -input=false
+              terraform plan -out=tfplan -input=false -var="aws_region=${AWS_REGION}" -var="aws_account_id=${AWS_ACCOUNT_ID}" -var="image_tag=${IMAGE_TAG}"
+              terraform apply -input=false tfplan
+            '''
+          }
+        }
+      }
+    }
+    stage('Post Deploy') {
+      steps {
+        echo "Deployment completed. Check App Runner service URLs in Terraform outputs or AWS Console."
+      }
+    }
+  }
+  post {
+    failure {
+      echo "Build failed. Check logs."
+    }
+  }
+}
